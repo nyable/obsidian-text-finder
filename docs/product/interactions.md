@@ -27,9 +27,10 @@
 以下行为经维护者批准，已有源码实现及自动回归；不等于全部宿主环境已验收：
 
 1. 关闭按钮、视图内 Escape、关闭命令、切换查找的关闭分支共用关闭语义，以关闭按钮为基准。
-   - 基准：`closeFinder()` 在可编辑 owner 存在且 `sourceModeWhenSearch` 开启时，根据有效的全局 livePreview 偏好恢复 `state.source`，然后隐藏面板。
-    - 偏好缺失、非布尔或读取抛错时不写模式；恢复的是全局偏好，不是保存的打开前视图状态。
+   - 基准：`closeFinder()` 在可编辑 owner 存在时请求恢复编辑偏好；仅当本次会话在该 owner 上确实强制过源码模式时，才根据有效的全局 livePreview 偏好写 `state.source`，然后隐藏面板。用户手动选择的源码模式、设置开启但从未触发强制切换、搜索后关闭设置，都不重置。
+    - 偏好缺失、非布尔或读取抛错时不写模式；恢复的是全局偏好，不是保存的打开前视图状态。模式切换尚未完成时先等待该次宿主写入，再重新读取状态恢复，避免旧 Promise 重新写回源码。
     - 模式恢复失败仍隐藏面板；Promise 拒绝被处理并提示。面板已经隐藏时关闭无副作用；Escape 仅在可见、未被消费、无修饰键且非组合输入时生效。组合输入同时检查 `isComposing`、旧式 229 及事件目标的 composition 状态；目标失焦清除状态，owner 销毁释放监听。
+   - 面板关闭后的“下一项/上一项”隐藏导航仍可强制源码模式；隐藏状态不会自动恢复，需下一次可见关闭或用户手动切换模式。模式切换重建编辑器时，导航在最终视图上完成滚动和选区，不因重建丢失目标。发布选区后，仅当页面焦点处于中立状态（如命令面板关闭后的 body/html）或已在该编辑器内时聚焦编辑器，以同步原生选区；可见 Finder、其他输入控件、菜单和设置保持焦点。原生查找不属于本恢复语义，不额外切换或清理。
 2. 开启 `clearAfterHidden` 后，关闭应同时清空查询和替换输入；关闭仍不等于重置所有查询选项。
     - 默认保留查找和替换文本及匹配选项；开启清空后也保留选项，不把关闭当作重置会话偏好。
 3. 用户主动关闭后，将键盘焦点交还该 Finder 所属笔记正文：源码／实时预览聚焦当前有效编辑器，阅读聚焦所属渲染正文。不额外导航、改写选区或恢复打开前的位置；阅读不切换编辑模式，也不恢复已清除的查找高亮。
@@ -39,9 +40,9 @@
 
 关闭回焦修复已收到维护者“通过”的验收反馈。该确认仅记录本次修复验收，不补写未提供的系统／宿主版本、主题、移动软键盘、分屏或弹窗场景的通过结论；证据范围见 [compatibility](../compatibility.md#验证能力)。
 
-依据：`src/features/finder/application/finder-session.ts` 的 `closeFinder()`／`setVisible()`／`resetMatches()`；`src/app/workspace-runtime.ts:registerFinderEvent()` 和 `workspace-commands.ts` 的 HideFind／ToggleFind 命令；`src/platform/obsidian/live-preview.ts:getLivePreviewPreference()`、`note-focus.ts:prepareNoteFocus()`。回归：`finder-session.test.ts` 的 close focus／mode restoration、`note-focus.test.ts`、`finder-panel.test.mjs` 的 user close／async close、浏览器 harness 的真实 Escape 后编辑输入／阅读 PageDown。上述约束经维护者明确确认，不来自源码推断；模拟回归不等于宿主验收。
+依据：`src/features/finder/application/finder-session.ts` 的 `closeFinder()`／`setVisible()`／`resetMatches()`／`scrollToMatch()`；`src/platform/codemirror/finder-editor.ts` 的 `prepareSource()`／`reveal()`／`sameDocument()`／`focus()`／`restoreMode()`；`src/app/workspace-runtime.ts:registerFinderEvent()` 和 `workspace-commands.ts` 的 HideFind／ToggleFind 命令；`src/platform/obsidian/live-preview.ts:getLivePreviewPreference()`、`note-focus.ts:prepareNoteFocus()`。回归：`finder-editor.test.ts` 的 prepareSource／reveal／sameDocument／focus guard／forced restore、`finder-session.test.ts` 的 close focus／mode restoration／重建导航／隐藏导航发布后聚焦、`note-focus.test.ts`、`finder-panel.test.mjs` 的 user close／async close／manual source／hidden navigation、`focus.spec.mjs` 的真实 Chromium 原生 Selection／焦点、`editor-isolation.test.mjs` 的双视图模式隔离。上述约束经维护者明确确认，不来自源码推断；模拟回归不等于宿主验收。
 
-范围不自动扩大到原生查找降级、视图销毁或插件卸载；这些路径当前承担隐藏／资源释放职责，是否执行同一模式恢复语义没有额外产品决定。
+范围不自动扩大到原生查找降级、视图销毁或插件卸载；原生查找明确不切换或清理模式，其余路径当前承担隐藏／资源释放职责，不执行同一模式恢复语义。
 
 ## 面板移动与贴边收起
 
@@ -101,7 +102,7 @@
 
 ## 导航与替换
 
-- 前后导航循环；过期文档／查询先重算。编辑定位滚动后可强制源码、选中匹配；保存历史不参与等待链。
+- 前后导航循环；过期文档／查询先重算。编辑定位先准备源码模式，再在最终编辑器上滚动并选中匹配；隐藏导航同样可触发强制，但不会在隐藏状态自动恢复。模式切换若只重建 EditorView，复用同一文档的匹配坐标；文档内容变化才重算。保存历史不参与等待链。
 - 异步宿主定位完成后再次核对捕获的 owner Window token 和窗口未关闭，不等待 layout 事件使旧操作失效；窗口迁移／关闭后不得发布旧选区或高亮。已经交给宿主的滚动／模式切换本身无法撤销。
 - 正文变化、文件打开、活动视图变化及布局刷新采用不主动滚动的重新匹配。
 - 替换前重新取得 owner 的 Editor、CodeMirror 和文档，重新计算原文变化。已关闭视图、阅读模式或上下文失效不作为写入目标。
@@ -113,8 +114,9 @@
 - 宿主完全拒绝替换事务时，不因 dispatch 正常返回而报告成功；保留未修改结果，不定位或额外前进、不自动重放。同值替换仍按实际接受的文档事务处理，不用文本相等冒充拒绝。核对宿主过滤后的变化集合及提交后的实际文档；部分过滤／改写造成不一致时返回失败，保留已发生写入，替换数未知（`changeCount: null`），提示检查正文，不定位、不提供重放替换或同步替换重试。
 - 匹配始终保留完整原文上下文，选区开启时只扫描允许范围内起点并接受完整包含的匹配；单次操作只展开目标匹配的模板，全部替换才展开所有模板。写入后定位失败提示“替换已完成”，不把它当作未写入，也不再额外前进。
 - 隐藏面板仍可通过编辑命令执行替换；安全来自写入前重算，而不是假设隐藏期间结果有效。
+- 命令面板的上一项／下一项与替换／全部替换只在当前 owner 已有 Finder 且查询非空时显示；关闭查找只在已有 Finder 可见时显示，恢复位置只在已有 Finder 时显示。可用性检查不创建 Finder；隐藏但保留查询的会话仍可导航或替换，从未打开、空查询或被 `clearAfterHidden` 清空时不显示。打开查找、切换查找及打开／切换替换区域仍是创建或展开入口，不套用该限制。
 
-依据：`src/features/finder/application/finder-session.ts` 的 `navigateMatch()`／`scrollToMatch()`／`replaceOnce()`／`replaceMatches()`、`replacement-operation.ts:runReplacement()`；`src/app/workspace-runtime.ts:registerEvent()`。回归：`tests/integration/editor-isolation.test.mjs`、`replacement.test.mjs`、`finder-editor.test.ts`、`finder-session.test.ts`、`tests/component/finder-panel.test.mjs`。
+依据：`src/features/finder/application/finder-session.ts` 的 `navigateMatch()`／`scrollToMatch()`／`replaceOnce()`／`replaceMatches()`、`replacement-operation.ts:runReplacement()`；`src/app/workspace-runtime.ts` 的 `registerEvent()`／`getExistingCommandFinder()`、`workspace-commands.ts:ownerFinderCommand()`／`hasSearch()`。回归：`tests/integration/editor-isolation.test.mjs`、`reading-commands.test.mjs`、`replacement.test.mjs`、`finder-editor.test.ts`、`finder-session.test.ts`、`tests/component/finder-panel.test.mjs`。
 
 ## 输入、焦点与菜单
 

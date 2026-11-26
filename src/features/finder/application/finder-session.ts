@@ -118,6 +118,8 @@ export function createFinderSession(editorSearch: FinderHost, runtime: FinderRun
 	const reportEditorError = (error: unknown) =>
 		editorSearch.reportError("search.EditorFailed", error);
 	const queryLane = new QueryLane(reportEditorError);
+	// A newer explicit navigation supersedes a pending mode preparation.
+	let navigationEpoch = 0;
 	let closeFocus: ReturnType<FinderHost["prepareCloseFocus"]> = null;
 	const cancelCloseFocus = () => {
 		closeFocus?.dispose();
@@ -533,10 +535,7 @@ export function createFinderSession(editorSearch: FinderHost, runtime: FinderRun
 		try {
 			const activeEditor = getEditorContext();
 			if (activeEditor) {
-				const { sourceModeWhenSearch } = editorSearch.preferences();
-				if (sourceModeWhenSearch) {
-					restoration = runtime.editor.restoreMode(activeEditor);
-				}
+				restoration = runtime.editor.restoreMode(activeEditor);
 			}
 		} catch (error) {
 			editorSearch.reportError("search.EditorFailed", error);
@@ -655,7 +654,9 @@ export function createFinderSession(editorSearch: FinderHost, runtime: FinderRun
 					: undefined,
 				extraSpec?.selection,
 			);
+			return true;
 		}
+		return false;
 	};
 	const setFindText = (
 		text: string,
@@ -917,48 +918,120 @@ export function createFinderSession(editorSearch: FinderHost, runtime: FinderRun
 				setFindText(uiState.cache.search, true, activeEditor);
 				return false;
 			}
-			const matched = uiState.cache.matches[uiState.cache.index];
+			const matches = uiState.cache.matches;
+			const matched = matches[uiState.cache.index];
 			if (!matched) return true;
 			const request = ++uiState.positionRequest;
+			const navigation = ++navigationEpoch;
 			const requestQuery = queryKey();
 			const requestIndex = uiState.cache.index;
+			const requestFile = activeEditor.file;
 			const window = editorSearch.environment();
 			const visible = uiState.cache.visible;
 			const { from, to } = matched;
 			const { sourceModeWhenSearch, moveCursorToMatch } = editorSearch.preferences();
-			const currentRequest = () =>
+			const contextCurrent = () =>
 				!uiState.disposed &&
+				navigationEpoch === navigation &&
 				uiState.positionRequest === request &&
 				uiState.cache.visible === visible &&
 				queryKey() === requestQuery &&
-				uiState.cache.index === requestIndex &&
 				editorSearch.environment() === window &&
 				!editorSearch.environmentClosed(window) &&
-				runtime.editor.ownerFile() === activeEditor.file;
-			return navigateToMatch({
-				currentRequest,
-				currentContext: () => isCurrentContext(activeEditor),
-				refreshRebuiltContext() {
-					const rebuilt = getEditorContext();
-					if (rebuilt && rebuilt.editorView !== activeEditor.editorView)
-						matchAgain(false);
-				},
-				reveal: () => runtime.editor.reveal(activeEditor, matched, sourceModeWhenSearch),
-				publish: () =>
-					emitChange(
-						true,
-						{ selection: moveCursorToMatch ? { anchor: from, head: to } : undefined },
-						activeEditor,
-					),
-				failed: (error) =>
-					editorSearch.reportError(
-						afterReplacement
-							? "search.ReplacedNavigationFailed"
-							: "search.EditorFailed",
-						error,
-					),
-				canReportAsyncFailure: () => !!getEditorContext(),
-			});
+				runtime.editor.ownerFile() === requestFile;
+			const currentRequest = () => contextCurrent() && uiState.cache.index === requestIndex;
+			const locate = (context: NonNullable<ReturnType<typeof getEditorContext>>) => {
+				if (!contextCurrent() || context.file !== requestFile) return false;
+				// Replacement positioning keeps the original stricter contract: a
+				// rebuilt or changed editor is refreshed in the background, never
+				// reselected.
+				const sameDocument = runtime.editor.sameDocument(activeEditor, context);
+				if (
+					afterReplacement &&
+					(context.editorView !== activeEditor.editorView || !sameDocument)
+				) {
+					matchAgain(false);
+					return false;
+				}
+				// Mode switching can rebuild the EditorView without changing the
+				// document. Keep valid offsets; only rematch when content changed.
+				if (sameDocument) {
+					uiState.cache.matches = matches;
+					uiState.cache.index = requestIndex;
+					uiState.matchedContext = context;
+					uiState.matchedQuery = queryKey();
+				} else {
+					uiState.cache.index = requestIndex;
+					uiState.matchedContext = null;
+					setFindText(uiState.cache.search, true, context, 0);
+					return false;
+				}
+				return navigateToMatch({
+					currentRequest,
+					currentContext: () => isCurrentContext(context),
+					refreshRebuiltContext() {
+						const rebuilt = getEditorContext();
+						if (rebuilt && rebuilt.editorView !== context.editorView) matchAgain(false);
+					},
+					reveal: () => runtime.editor.reveal(context, matched),
+					publish: () => {
+						const published = emitChange(
+							true,
+							{
+								selection: moveCursorToMatch
+									? { anchor: from, head: to }
+									: undefined,
+							},
+							context,
+						);
+						// A hidden command can arrive from the command palette,
+						// whose closing leaves focus on the page body. The native
+						// selection is not painted until the editor owns focus.
+						if (published && !visible && !afterReplacement && moveCursorToMatch)
+							runtime.editor.focus(context);
+					},
+					failed: (error) =>
+						editorSearch.reportError(
+							afterReplacement
+								? "search.ReplacedNavigationFailed"
+								: "search.EditorFailed",
+							error,
+						),
+					canReportAsyncFailure: () => !!getEditorContext(),
+				});
+			};
+			const prepared = () => {
+				const context = getEditorContext();
+				return context ? locate(context) : false;
+			};
+			const preparation = sourceModeWhenSearch
+				? runtime.editor.prepareSource(activeEditor)
+				: undefined;
+			if (preparation && typeof preparation.then === "function")
+				return Promise.resolve(preparation).then(prepared, (error) => {
+					if (!uiState.disposed) {
+						editorSearch.reportError(
+							afterReplacement
+								? "search.ReplacedNavigationFailed"
+								: "search.EditorFailed",
+							error,
+						);
+						// Mode preparation failed, but the current view may still be
+						// viable. Keep the former best-effort scroll without selecting.
+						const context = getEditorContext();
+						if (context && contextCurrent() && context.file === requestFile) {
+							try {
+								void Promise.resolve(runtime.editor.reveal(context, matched)).catch(
+									() => {},
+								);
+							} catch {
+								// The original mode error remains the reported failure.
+							}
+						}
+					}
+					return false;
+				});
+			return prepared();
 		} catch (error) {
 			editorSearch.reportError(
 				afterReplacement ? "search.ReplacedNavigationFailed" : "search.EditorFailed",

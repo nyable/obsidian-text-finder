@@ -19,8 +19,8 @@ function environment() {
 		available = true;
 	const file = { path: "same.md" },
 		view = {},
-		editorIdentity = {},
-		editorView = {};
+		editorIdentity = {};
+	let editorView = {};
 	const document = (text: string) => ({ length: text.length, toString: () => text });
 	let doc = document(source);
 	const snapshot = (): EditingSnapshot | null =>
@@ -33,7 +33,11 @@ function environment() {
 		documentLength: () => doc.length,
 		setScope: vi.fn(),
 		publish: vi.fn(),
+		sameDocument: (left, right) =>
+			left.doc === right.doc || left.doc.toString() === right.doc.toString(),
+		prepareSource: vi.fn(),
 		reveal: vi.fn(),
+		focus: vi.fn(),
 		restoreMode: vi.fn(),
 		commitResult: (captured) => ({
 			changed: doc !== captured.doc,
@@ -86,6 +90,12 @@ function environment() {
 		editor,
 		writes,
 		source: () => source,
+		current: snapshot,
+		document,
+		rebuildEditor(nextDoc = doc) {
+			editorView = {};
+			doc = nextDoc;
+		},
 		edit(text: string) {
 			source = text;
 			doc = document(text);
@@ -111,6 +121,9 @@ describe("Finder application with explicit owner ports", () => {
 			expect(h.session.isVisible()).toBe(false);
 			expect(focus.restore).toHaveBeenCalledOnce();
 			expect(focus.dispose).toHaveBeenCalledOnce();
+			// Mode restoration is adapter-owned; close must ask even when the
+			// preference is currently off so an earlier forced switch can unwind.
+			expect(h.editor.restoreMode).toHaveBeenCalledOnce();
 			h.session.closeFinder();
 			expect(h.host.prepareCloseFocus).toHaveBeenCalledOnce();
 			h.session.setVisible(false);
@@ -118,6 +131,15 @@ describe("Finder application with explicit owner ports", () => {
 			h.dispose();
 		},
 	);
+
+	it("does not request mode restoration without an editable owner", () => {
+		const h = environment();
+		h.closeOwner();
+		h.session.setVisible(true, "cat");
+		h.session.closeFinder();
+		expect(h.editor.restoreMode).not.toHaveBeenCalled();
+		h.dispose();
+	});
 
 	it.each(["success", "sync failure", "async failure"])(
 		"closes immediately and returns focus after mode restoration: %s",
@@ -186,6 +208,137 @@ describe("Finder application with explicit owner ports", () => {
 		expect(h.editor.restoreMode).toHaveBeenCalledOnce();
 		expect(h.session.isVisible()).toBe(false);
 		h.dispose();
+	});
+
+	describe("hidden navigation across an editor rebuild", () => {
+		const deferred = () => {
+			let resolve!: () => void;
+			const promise = new Promise<void>((done) => {
+				resolve = done;
+			});
+			return { promise, resolve };
+		};
+		const settle = async () => {
+			for (let index = 0; index < 8; index++) await Promise.resolve();
+		};
+		const prepare = (h: ReturnType<typeof environment>) => {
+			const pending = deferred();
+			h.preferences.sourceModeWhenSearch = true;
+			h.preferences.moveCursorToMatch = true;
+			h.session.setVisible(true, "cat");
+			h.session.setVisible(false);
+			vi.mocked(h.editor.publish).mockClear();
+			vi.mocked(h.editor.reveal).mockClear();
+			vi.mocked(h.editor.focus).mockClear();
+			const matcher = vi.spyOn(h.host, "matcher");
+			h.editor.prepareSource = vi.fn(() => pending.promise);
+			return { pending, matcher };
+		};
+
+		it("prepares source, reuses matches, and selects on the rebuilt view", async () => {
+			const h = environment();
+			const { pending, matcher } = prepare(h);
+			h.session.toNextMatch();
+			expect(h.session.getSearchCache().index).toBe(1);
+			expect(h.editor.prepareSource).toHaveBeenCalledOnce();
+			expect(h.editor.reveal).not.toHaveBeenCalled();
+			h.rebuildEditor(h.document("cat cat"));
+			const rebuilt = h.current()!;
+			pending.resolve();
+			await settle();
+			expect(matcher).not.toHaveBeenCalled();
+			expect(h.editor.reveal).toHaveBeenCalledWith(
+				rebuilt,
+				expect.objectContaining({ from: 4, to: 7 }),
+			);
+			expect(h.editor.publish).toHaveBeenLastCalledWith(
+				rebuilt,
+				expect.objectContaining({ visible: false, index: 1 }),
+				{ anchor: 4, head: 7 },
+			);
+			expect(h.editor.focus).toHaveBeenCalledWith(rebuilt);
+			expect(vi.mocked(h.editor.focus).mock.invocationCallOrder.at(-1)).toBeGreaterThan(
+				vi.mocked(h.editor.publish).mock.invocationCallOrder.at(-1)!,
+			);
+			expect(h.session.isVisible()).toBe(false);
+			expect(h.editor.restoreMode).not.toHaveBeenCalled();
+			h.dispose();
+		});
+
+		it("rematches once when the rebuilt document content changed", async () => {
+			const h = environment();
+			const { pending, matcher } = prepare(h);
+			h.session.toNextMatch();
+			h.rebuildEditor(h.document("cat cat!"));
+			pending.resolve();
+			await settle();
+			expect(matcher).toHaveBeenCalledOnce();
+			expect(h.editor.publish).toHaveBeenLastCalledWith(
+				h.current(),
+				expect.objectContaining({ visible: false, index: 1 }),
+				{ anchor: 4, head: 7 },
+			);
+			expect(h.session.isVisible()).toBe(false);
+			h.dispose();
+		});
+
+		it("lets a newer navigation supersede a pending preparation", async () => {
+			const h = environment();
+			const { pending, matcher } = prepare(h);
+			h.session.toNextMatch();
+			h.session.toPreviousMatch();
+			expect(h.editor.prepareSource).toHaveBeenCalledTimes(2);
+			pending.resolve();
+			await settle();
+			expect(matcher).not.toHaveBeenCalled();
+			expect(h.session.getSearchCache().index).toBe(0);
+			expect(h.editor.publish).toHaveBeenCalledOnce();
+			expect(h.editor.publish).toHaveBeenLastCalledWith(
+				expect.anything(),
+				expect.objectContaining({ visible: false, index: 0 }),
+				{ anchor: 0, head: 3 },
+			);
+			expect(h.editor.focus).toHaveBeenCalledOnce();
+			h.dispose();
+		});
+
+		it("does not move focus during visible navigation", async () => {
+			const h = environment();
+			h.preferences.sourceModeWhenSearch = true;
+			h.preferences.moveCursorToMatch = true;
+			h.session.setVisible(true, "cat");
+			await settle();
+			vi.mocked(h.editor.focus).mockClear();
+			h.session.toNextMatch();
+			await settle();
+			expect(h.editor.publish).toHaveBeenCalled();
+			expect(h.editor.focus).not.toHaveBeenCalled();
+			h.dispose();
+		});
+
+		it("does not focus when cursor selection is disabled", async () => {
+			const h = environment();
+			const { pending } = prepare(h);
+			h.preferences.moveCursorToMatch = false;
+			h.session.toNextMatch();
+			pending.resolve();
+			await settle();
+			expect(h.editor.publish).toHaveBeenCalledOnce();
+			expect(h.editor.focus).not.toHaveBeenCalled();
+			h.dispose();
+		});
+
+		it("does not focus after the hidden request goes stale", async () => {
+			const h = environment();
+			const { pending } = prepare(h);
+			h.session.toNextMatch();
+			h.closeOwner();
+			pending.resolve();
+			await settle();
+			expect(h.editor.publish).not.toHaveBeenCalled();
+			expect(h.editor.focus).not.toHaveBeenCalled();
+			h.dispose();
+		});
 	});
 	it("restores a folded replacement, captures hidden text, and never executes it on application", () => {
 		const h = environment();

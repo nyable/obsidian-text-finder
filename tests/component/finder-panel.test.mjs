@@ -87,11 +87,14 @@ function mount(_t, matcher, settings = {}, open = true) {
 	const pending = new Promise((done) => {
 		resolve = done;
 	});
+	let source = true;
 	const view = {
 		file: { path: "a.md" },
 		getMode: () => "source",
-		getState: () => ({ mode: "source", source: true }),
-		setState: () => {},
+		getState: () => ({ mode: "source", source }),
+		setState: (state) => {
+			source = state.source === true;
+		},
 	};
 	const editor = {
 		getValue: () => editor.cm.state.doc.toString(),
@@ -126,6 +129,7 @@ function mount(_t, matcher, settings = {}, open = true) {
 			historyMaxCount: 10,
 			searchHistory: [],
 			moveCursorToMatch: true,
+			sourceModeWhenSearch: true,
 			...settings,
 		},
 		reportError() {},
@@ -171,6 +175,10 @@ function mount(_t, matcher, settings = {}, open = true) {
 		editorSearch,
 		resolve,
 		saves: () => saves,
+		setSource: (value) => {
+			source = value;
+		},
+		source: () => source,
 	};
 }
 
@@ -185,6 +193,15 @@ const deferred = () => {
 const settlePosition = async () => {
 	for (let i = 0; i < 8; i++) await Promise.resolve();
 	await tick();
+};
+// Put the fake editor in Live Preview and navigate once with a working host
+// write, so close-restoration tests exercise the forced-ownership path.
+const forceSourceMode = (h, query = "cat") => {
+	h.setSource(false);
+	h.view.setState = (state) => {
+		h.setSource(state.source === true);
+	};
+	h.component.setFindText(query, true);
 };
 
 for (const replacement of ["dog", "cat"]) {
@@ -2347,6 +2364,7 @@ async function mountReplacement(t) {
 		h = mount(t, matcher);
 	matcher.requests[0].resolve(matchedCats);
 	await settlePosition();
+	h.setSource(false);
 	setReplacement(h, "cat!");
 	return { ...h, matcher };
 }
@@ -3220,6 +3238,7 @@ test("async replacement positioning commits once and advances only after success
 	await tick();
 	const position = deferred();
 	setReplacement(h, "cat!");
+	h.setSource(false);
 	h.view.setState = () => position.promise;
 	const result = h.component.replaceOnce();
 	assert.equal(result.changed, true);
@@ -3239,6 +3258,7 @@ test("async replacement mode rejection prevents additional navigation and report
 	const errors = [];
 	h.plugin.reportError = (key) => errors.push(key);
 	setReplacement(h, "cat!");
+	h.setSource(false);
 	h.view.setState = () => position.promise;
 	const result = h.component.replaceOnce();
 	position.reject(new Error("host rejected"));
@@ -3252,7 +3272,7 @@ test("async replacement mode rejection prevents additional navigation and report
 	assert.deepEqual(errors, ["search.ReplacedNavigationFailed"]);
 });
 
-for (const [name, invalidate] of [
+for (const [name, invalidate, expectedScrolls = 0] of [
 	[
 		"close and reopen",
 		(h) => {
@@ -3260,6 +3280,7 @@ for (const [name, invalidate] of [
 			h.view.setState = () => {};
 			h.component.setVisible(true, "cat");
 		},
+		1,
 	],
 	[
 		"query changes away and back",
@@ -3285,16 +3306,25 @@ for (const [name, invalidate] of [
 		await tick();
 		const position = deferred();
 		setReplacement(h, "cat!");
+		h.setSource(false);
 		h.view.setState = () => position.promise;
 		const result = h.component.replaceOnce();
 		invalidate(h);
-		const count = h.specs.length;
+		const changes = h.specs.filter((spec) => spec && "changes" in spec).length;
 		const scrolls = h.scrolls.length;
 		position.resolve();
 		assert.equal(await result.navigationCompletion, false);
 		await settlePosition();
-		assert.equal(h.specs.length, count);
-		assert.equal(h.scrolls.length, scrolls);
+		assert.equal(
+			h.specs.filter((spec) => spec && "changes" in spec).length,
+			changes,
+			"late replacement must not write again",
+		);
+		assert.equal(
+			h.scrolls.length,
+			scrolls + expectedScrolls,
+			"late replacement must not scroll; reopening may select its retained query",
+		);
 		assert.equal(
 			h.specs.filter(
 				(spec) =>
@@ -3312,18 +3342,19 @@ test("out-of-order same-query navigation only selects the newest requested match
 	const first = deferred(),
 		second = deferred();
 	let calls = 0;
+	h.setSource(false);
 	h.view.setState = () => (++calls === 1 ? first : second).promise;
 	h.component.toNextMatch();
 	h.component.toPreviousMatch();
 	const count = h.specs.length;
 	second.resolve();
 	await settlePosition();
+	assert.equal(h.specs.length, count, "a mode write cannot select before its chain runs");
+	first.resolve();
+	await settlePosition();
 	assert.equal(h.specs.at(-1).selection.anchor, 0);
 	const selected = h.specs.length;
 	assert.equal(selected, count + 1);
-	first.resolve();
-	await settlePosition();
-	assert.equal(h.specs.length, selected);
 });
 
 test("async mode rebuild refreshes matches without dispatching old coordinates or advancing", async (t) => {
@@ -3331,6 +3362,7 @@ test("async mode rebuild refreshes matches without dispatching old coordinates o
 	await tick();
 	const position = deferred();
 	setReplacement(h, "cat!");
+	h.setSource(false);
 	h.view.setState = () => position.promise;
 	const result = h.component.replaceOnce();
 	const old = h.view.editor.cm;
@@ -3361,6 +3393,7 @@ test("late positioning rejection after destruction has no notice or editor effec
 	const position = deferred();
 	const errors = [];
 	h.plugin.reportError = (key) => errors.push(key);
+	h.setSource(false);
 	h.view.setState = () => position.promise;
 	setReplacement(h, "cat!");
 	const result = h.component.replaceOnce();
@@ -3378,6 +3411,7 @@ test("hidden replacement retains safe async next-match behavior while the finder
 	await tick();
 	h.component.setVisible(false);
 	const position = deferred();
+	h.setSource(false);
 	h.view.setState = () => position.promise;
 	setReplacement(h, "cat!");
 	const result = h.component.replaceOnce();
@@ -3845,7 +3879,9 @@ function replacementCommand(h) {
 	h.plugin.app = { workspace: { on: () => {} } };
 	const search = new EditorSearch(h.plugin);
 	search.getCommandFinder = () => h.component;
-	return () => commands.get("text-finder-replace").editorCallback(h.view.editor, h.view);
+	search.getExistingCommandFinder = () => h.component;
+	return () =>
+		commands.get("text-finder-replace").editorCheckCallback(false, h.view.editor, h.view);
 }
 
 for (const { replacement, index = 0, query = "cat", content, next, scrollCount, range } of [
@@ -4782,7 +4818,7 @@ test("custom toolbar and collapsed layouts do not retain or receive the default 
 
 for (const [name, vault, expected] of [
 	["live preview enabled", { getConfig: () => true }, false],
-	["live preview disabled", { getConfig: () => false }, true],
+	["live preview disabled", { getConfig: () => false }, undefined],
 	["internal configuration API unavailable", {}, undefined],
 	["internal preference is not a boolean", { getConfig: () => "true" }, undefined],
 	[
@@ -4801,6 +4837,7 @@ for (const [name, vault, expected] of [
 		const states = [];
 		h.plugin.settings.sourceModeWhenSearch = true;
 		h.plugin.app = { ...h.plugin.app, vault };
+		forceSourceMode(h);
 		// Keep the real component action and owner context; only observe mode writes.
 		h.view.setState = (state) => states.push({ ...state });
 		h.component.closeFinder();
@@ -4812,6 +4849,47 @@ for (const [name, vault, expected] of [
 		);
 	});
 }
+
+test("disabled source forcing never writes editor mode", async (t) => {
+	const h = mount(t, undefined, { sourceModeWhenSearch: false });
+	await tick();
+	const states = [];
+	h.plugin.app = { ...h.plugin.app, vault: { getConfig: () => true } };
+	h.setSource(false);
+	h.view.setState = (state) => states.push(state.source);
+	h.component.setFindText("cat", true);
+	h.component.closeFinder();
+	await tick();
+	assert.deepEqual(states, []);
+	assert.equal(h.source(), false);
+});
+
+test("closing restores a forced mode even after the preference is disabled", async (t) => {
+	const h = mount(t);
+	await tick();
+	const states = [];
+	h.plugin.app = { ...h.plugin.app, vault: { getConfig: () => true } };
+	forceSourceMode(h);
+	h.plugin.settings.sourceModeWhenSearch = false;
+	h.view.setState = (state) => states.push(state.source);
+	h.component.closeFinder();
+	await tick();
+	assert.deepEqual(states, [false]);
+});
+
+test("closing Finder does not rewrite a manually chosen source mode", async (t) => {
+	const h = mount(t);
+	await tick();
+	const states = [];
+	h.plugin.settings.sourceModeWhenSearch = true;
+	h.plugin.app = { ...h.plugin.app, vault: { getConfig: () => true } };
+	h.setSource(true);
+	h.view.setState = (state) => states.push({ ...state });
+	h.component.closeFinder();
+	await tick();
+	assert.deepEqual(states, []);
+	assert.equal(h.source(), true);
+});
 
 test("close clears both inputs only when configured, preserving all match preferences", async (t) => {
 	const h = mount(t);
@@ -4875,6 +4953,10 @@ test("all user close entry points restore mode once; hidden close is inert", asy
 		() => commands.get("text-finder-toggle-find").checkCallback(false),
 	]) {
 		h.component.setVisible(true, "cat");
+		forceSourceMode(h);
+		h.view.setState = (state) => {
+			states.push(state.source);
+		};
 		states.length = 0;
 		close();
 		assert.equal(h.component.isVisible(), false);
@@ -4934,6 +5016,48 @@ for (const moveCursorToMatch of [true, false]) {
 	});
 }
 
+test("hidden navigation selects on the editor rebuilt by its source-mode switch", async (t) => {
+	const h = mount(t);
+	await tick();
+	h.setSource(false);
+	h.component.closeFinder();
+	const pending = deferred();
+	h.view.setState = () => pending.promise;
+	const old = h.view.editor.cm;
+	let lateOldDispatch = 0;
+	old.dispatch = () => lateOldDispatch++;
+	h.component.toNextMatch();
+	const rebuilt = {
+		state: EditorState.create({ doc: "cat cat", extensions: [searchScopeField] }),
+		dispatch(spec) {
+			h.specs.push(spec);
+			this.state =
+				spec instanceof stateModule.Transaction
+					? spec.state
+					: this.state.update({
+							changes: spec.changes,
+							selection: spec.selection,
+							annotations: spec.annotations,
+							effects:
+								spec.effects instanceof stateModule.StateEffect
+									? spec.effects
+									: undefined,
+						}).state;
+		},
+	};
+	h.view.editor.cm = rebuilt;
+	pending.resolve();
+	await settlePosition();
+	assert.equal(h.component.isVisible(), false);
+	assert.equal(lateOldDispatch, 0);
+	assert.deepEqual(rebuilt.state.selection.toJSON(), {
+		ranges: [{ anchor: 4, head: 7 }],
+		main: 0,
+	});
+	assert.equal(h.component.getSearchCache().index, 1);
+	assert.deepEqual(h.scrolls.at(-1), { from: 4, to: 7 });
+});
+
 test("reading user close entry points return focus to the body without navigation or editor access", async (t) => {
 	const h = mountReading(t);
 	await tick();
@@ -4975,6 +5099,7 @@ test("async close focuses the rebuilt editor, but never overrides a newer user f
 	onTestFinished(() => external.remove());
 	for (const interrupt of [false, true]) {
 		h.component.setVisible(true, "cat");
+		forceSourceMode(h);
 		const pending = deferred();
 		h.view.setState = () => pending.promise;
 		h.component.closeFinder();
@@ -5005,6 +5130,7 @@ test("mode failures still hide Finder and rejected promises are reported", async
 		() => Promise.reject(new Error("async")),
 	]) {
 		h.component.setVisible(true, "");
+		forceSourceMode(h);
 		h.view.setState = action;
 		h.component.closeFinder();
 		await Promise.resolve();

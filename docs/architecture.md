@@ -60,11 +60,15 @@ main.ts → app/create-plugin-runtime.ts    Obsidian 插件默认导出与装配
 
 宿主只持有 `FinderCommands` 和挂载生命周期，不获取 session.state／内部事件／原始编辑器。`finderCommands()` 显式挑选命令，`FinderPanel.vue` 只暴露该对象。真实组件、纯端口及渲染边界分别有回归，不因默认 Vue mount 成功就推定跨窗口安全。
 
+`registerWorkspaceCommands()` 的可用性检查只读当前 owner 的既有 Finder 与查询，不懒创建：导航和替换要求非空查询，关闭要求可见，恢复位置要求实例；隐藏会话保留查询时仍可执行，执行时再按 owner 解析会话并沿用替换前重算／身份校验。打开类命令保留执行时创建。
+
 ### 查询与导航
 
 输入 → `setFindText()` → 编辑／阅读路由 → 捕获查询、范围与 owner 身份 → 计算 → 校验当前身份 → 发布结果／导航。编辑发布绑定不可变 doc，正文变化先清旧高亮。`QueryLane` 使用 idle／pending 可辨识状态；同查询追加导航意图，收起面板只暂停定位，过期 promise 不发布。文件、编辑器、文档、模式、Window token、查询和范围代次分别校验，不合并成一个全局序号。
 
-`scrollToMatch()` 保留同步和异步宿主定位时序；模式切换可能重建编辑器，完成后须重新校验，包括捕获的环境 token 未变及 `environmentClosed()` 为 false，不依赖 layout 事件及时使旧请求失效。过期请求不得提交 selection。无匹配不滚动。保存历史不是导航的一部分，不等待磁盘。回归：`tests/integration/finder-session.test.ts` 的 `rejects late navigation after owner window`。
+`scrollToMatch()` 保留同步和异步宿主定位时序；编辑定位先通过 `prepareSource()` 等待模式切换，再重新取得最终 EditorView。`sameDocument()` 证明底层文档内容未变时复用原匹配坐标，仅在内容变化时按目标索引重算；过期请求仍按环境 token、查询、可见性和导航令牌失效，不依赖 layout 事件，也不把旧坐标提交到重建视图。无匹配不滚动。隐藏导航发布选区后由 `focus()` 在页面焦点中立时同步原生 DOM selection，不覆盖可见面板或其他控件的焦点。保存历史不是导航的一部分，不等待磁盘。回归：`tests/integration/finder-session.test.ts` 的重建／同文档复用／过期导航／发布后聚焦顺序，`finder-editor.test.ts` 的 `sameDocument()`／`focus()` 焦点保护，`tests/browser/focus.spec.mjs` 的真实 Chromium 原生 Selection。
+
+`createFinderEditor().prepareSource()` 只在编辑定位确实需要从实时预览切到源码时写 `state.source`，并在适配器内按 owner 视图记录本次强制；`reveal()` 只滚动最终上下文；`focus()` 只在中立页面状态下调用 `EditorView.focus()` 同步原生选区，不写模式、不主动滚动或抢占其他控件焦点。宿主模式写入返回 Promise 时按视图串行，`prepareSource()` 也等待已有写入后再决定是否切换；`restoreMode()` 只撤销该记录，按全局 `livePreview` 偏好恢复，手动源码不被关闭重置。平台只比较不可变文档内容判断坐标是否可复用；这些身份与 pending 都留在 platform 适配器，不进入 Vue 状态。
 
 `showFloatingEntry()` 只显示被动收起入口，不聚焦、不匹配旧查询。布局提交后的修正再次校验 panel intent、文件和 Document；手动位置不重置。展开命令与点击使用不同的原有焦点策略，关闭契约见 interactions，不从内部方法名推导产品行为。
 

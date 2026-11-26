@@ -25,9 +25,11 @@ function editorView(content) {
 	view.modeChanges = [];
 	view.mode = "source";
 	view.getMode = () => view.mode;
-	view.getState = () => ({ mode: "source", source: true });
+	view.source = true;
+	view.getState = () => ({ mode: "source", source: view.source });
 	view.setState = (state) => {
 		view.modeChanges.push(state);
+		view.source = state.source === true;
 	};
 	view.editor = {
 		getValue: () => view.editor.cm.state.doc.toString(),
@@ -338,7 +340,7 @@ test("single replacement policy cannot navigate a file switched during dispatch"
 		h.a.file = { path: "new.md" };
 		h.a.editor.cm.state = EditorState.create({ doc: "cat cat" });
 	};
-	h.commands.get("text-finder-replace").editorCallback(h.a.editor, h.a);
+	h.commands.get("text-finder-replace").editorCheckCallback(false, h.a.editor, h.a);
 	assert.equal(h.a.editor.getValue(), "cat cat");
 	assert.equal(h.a.scrolls.length, 0);
 	assert.equal(h.fa.getSearchCache().matches.length, 0);
@@ -349,7 +351,7 @@ test("hidden single replacement command still revalidates offsets and advances",
 	h.fa.setVisible(false);
 	h.fa.setReplacementText("cat!");
 	h.a.editor.cm.state = EditorState.create({ doc: "prefix cat cat" });
-	h.commands.get("text-finder-replace").editorCallback(h.a.editor, h.a);
+	h.commands.get("text-finder-replace").editorCheckCallback(false, h.a.editor, h.a);
 	assert.equal(h.a.editor.getValue(), "prefix cat! cat");
 	assert.equal(h.fa.isVisible(), false);
 	assert.equal(h.fa.getSearchCache().index, 1);
@@ -401,7 +403,7 @@ for (const id of ["text-finder-replace", "text-finder-replace-all"]) {
 		h.activate(h.b);
 		h.fa.setReplacementText("dog");
 		const count = h.b.transactions.length;
-		h.commands.get(id).editorCallback(h.a.editor, { file: h.a.file });
+		h.commands.get(id).editorCheckCallback(false, h.a.editor, { file: h.a.file });
 		assert.equal(h.b.transactions.length, count);
 		assert.ok(h.a.scrolls.length > 0 || h.a.editor.getValue().includes("dog"));
 	});
@@ -440,6 +442,137 @@ for (const id of ["text-finder-next-match", "text-finder-previous-match"]) {
 		assert.equal(h.b.scrolls.length, 1);
 	});
 }
+
+test("navigation commands require an existing owner query and keep hidden execution", () => {
+	const h = environment();
+	const resources = h.search.owners.ensure(h.a);
+	const finder = resources.finder;
+	resources.finder = undefined;
+	for (const id of ["text-finder-next-match", "text-finder-previous-match"]) {
+		const command = h.commands.get(id);
+		assert.equal(command.checkCallback(true), false);
+		assert.equal(command.checkCallback(false), false);
+		assert.equal(resources.finder, undefined, "availability must not create a Finder");
+	}
+	assert.equal(h.a.scrolls.length, 0);
+
+	resources.finder = finder;
+	h.fa.setFindText("", false);
+	for (const id of ["text-finder-next-match", "text-finder-previous-match"])
+		assert.equal(h.commands.get(id).checkCallback(true), false);
+
+	h.fa.setFindText("cat", false);
+	h.fa.setVisible(false);
+	for (const id of ["text-finder-next-match", "text-finder-previous-match"]) {
+		const command = h.commands.get(id);
+		assert.equal(command.checkCallback(true), true);
+		command.checkCallback(false);
+	}
+	assert.equal(h.a.scrolls.length, 2);
+	assert.equal(h.fa.isVisible(), false);
+});
+
+test("clearAfterHidden removes hidden navigation and replacement commands", () => {
+	const h = environment();
+	h.plugin.settings.clearAfterHidden = true;
+	h.fa.closeFinder();
+	assert.equal(h.fa.getSearchCache().search, "");
+	for (const id of ["text-finder-next-match", "text-finder-previous-match"])
+		assert.equal(h.commands.get(id).checkCallback(true), false);
+	for (const id of ["text-finder-replace", "text-finder-replace-all"])
+		assert.equal(h.commands.get(id).editorCheckCallback(true, h.a.editor, h.a), false);
+	assert.equal(h.commands.get("text-finder-hide-find").checkCallback(true), false);
+});
+
+test("hide and reset commands require an existing Finder and hide tracks visibility", () => {
+	const h = environment();
+	const resources = h.search.owners.ensure(h.a);
+	const finder = resources.finder;
+	const hide = h.commands.get("text-finder-hide-find");
+	const reset = h.commands.get("text-finder-reset-position");
+	resources.finder = undefined;
+	assert.equal(hide.checkCallback(true), false);
+	assert.equal(reset.checkCallback(true), false);
+	assert.equal(resources.finder, undefined);
+
+	resources.finder = finder;
+	assert.equal(finder.isVisible(), true);
+	assert.equal(hide.checkCallback(true), true);
+	assert.equal(reset.checkCallback(true), true);
+	finder.setVisible(false);
+	assert.equal(hide.checkCallback(true), false);
+	assert.equal(reset.checkCallback(true), true);
+});
+
+test("replacement commands require an existing editable Finder with a query", async () => {
+	const h = environment();
+	const resources = h.search.owners.ensure(h.a);
+	const finder = resources.finder;
+	resources.finder = undefined;
+	for (const id of ["text-finder-replace", "text-finder-replace-all"]) {
+		const command = h.commands.get(id);
+		assert.equal(command.editorCallback, undefined);
+		assert.equal(command.editorCheckCallback(true, h.a.editor, h.a), false);
+		assert.equal(command.editorCheckCallback(false, h.a.editor, h.a), false);
+		assert.equal(resources.finder, undefined);
+	}
+	assert.equal(h.a.transactions.filter((spec) => spec.changes).length, 0);
+
+	resources.finder = finder;
+	h.fa.setFindText("", false);
+	for (const id of ["text-finder-replace", "text-finder-replace-all"])
+		assert.equal(h.commands.get(id).editorCheckCallback(true, h.a.editor, h.a), false);
+
+	h.fa.setReplacementText("dog");
+	h.fa.setFindText("cat", false);
+	h.fa.setVisible(false);
+	const replace = h.commands.get("text-finder-replace");
+	assert.equal(replace.editorCheckCallback(true, h.a.editor, h.a), true);
+	assert.equal(h.a.transactions.filter((spec) => spec.changes).length, 0);
+	replace.editorCheckCallback(false, h.a.editor, h.a);
+	await Promise.resolve();
+	await Promise.resolve();
+	assert.equal(h.a.editor.getValue(), "dog cat");
+
+	const replaceAll = h.commands.get("text-finder-replace-all");
+	assert.equal(replaceAll.editorCheckCallback(true, h.a.editor, h.a), true);
+	replaceAll.editorCheckCallback(false, h.a.editor, h.a);
+	await Promise.resolve();
+	await Promise.resolve();
+	assert.equal(h.a.editor.getValue(), "dog dog");
+});
+
+test("hidden navigation may force source only for its owner", () => {
+	const h = environment();
+	h.plugin.settings.sourceModeWhenSearch = true;
+	h.a.source = false;
+	h.b.source = false;
+	h.fa.setVisible(false);
+	h.fa.toNextMatch();
+	assert.equal(h.a.modeChanges.length, 1);
+	assert.equal(h.a.source, true);
+	assert.equal(h.b.modeChanges.length, 0);
+	assert.equal(h.b.source, false);
+	// Hidden close is inert; the documented hidden-navigation behavior keeps
+	// Source mode until a later visible close or a manual mode switch.
+	h.fa.closeFinder();
+	assert.equal(h.a.source, true);
+});
+
+test("closing a forced owner restores only that split view", () => {
+	const h = environment();
+	h.plugin.settings.sourceModeWhenSearch = true;
+	h.plugin.app = { ...h.plugin.app, vault: { getConfig: () => true } };
+	h.a.source = false;
+	h.b.source = false;
+	h.fa.toNextMatch();
+	h.fb.toNextMatch();
+	assert.equal(h.a.source, true);
+	assert.equal(h.b.source, true);
+	h.fa.closeFinder();
+	assert.equal(h.a.source, false);
+	assert.equal(h.b.source, true);
+});
 
 test("unloading invalidates saved contexts and event callbacks", () => {
 	const h = environment();

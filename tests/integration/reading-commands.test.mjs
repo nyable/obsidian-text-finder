@@ -40,9 +40,15 @@ function environment() {
 	const events = new Map();
 	const commands = new Map();
 	view.showSearch = () => calls.push(["native"]);
+	let visible = true;
 	const finder = {
 		isDocked: () => false,
-		closeFinder: () => calls.push(["close"]),
+		isVisible: () => visible,
+		getSearchCache: () => ({ search: "cat" }),
+		closeFinder: () => {
+			visible = false;
+			calls.push(["close"]);
+		},
 		setVisible: (...args) => calls.push(["visible", ...args]),
 		toggleVisible: () => calls.push(["toggle"]),
 		toNextMatch: () => calls.push(["next"]),
@@ -86,6 +92,7 @@ function environment() {
 		calls,
 		notices,
 		search,
+		finder,
 		created: () => created,
 		close: () => {
 			open = false;
@@ -130,12 +137,11 @@ test("preset commands preserve IDs, do not create a Finder during availability c
 test("reset-position command operates on an existing owner only and sets no default shortcut", () => {
 	const h = environment(),
 		command = h.commands.get("text-finder-reset-position");
+	assert.equal(command.checkCallback(true), false);
+	assert.equal(command.hotkeys, undefined);
+	h.search.owners.ensure(h.view).finder = h.finder;
 	assert.equal(command.checkCallback(true), true);
 	assert.equal(h.created(), 0);
-	assert.equal(command.hotkeys, undefined);
-	const finder = h.search.getFinder(h.view);
-	h.calls.length = 0;
-	h.search.owners.ensure(h.view).finder = finder;
 	command.checkCallback(false);
 	assert.deepEqual(h.calls, [["reset-position"]]);
 	h.close();
@@ -248,14 +254,11 @@ for (const [id, action] of [
 ]) {
 	test(`${id} works in reading mode, with no mutation during availability checks`, () => {
 		const h = environment();
+		h.search.owners.ensure(h.view).finder = h.finder;
+		if (id === "text-finder-toggle-find") h.finder.isVisible = () => false;
 		const command = h.commands.get(id);
 		assert.equal(command.checkCallback(true), true);
 		assert.equal(h.created(), 0);
-		if (id === "text-finder-hide-find")
-			h.search.owners.ensure(h.view).finder = {
-				closeFinder: () => h.calls.push(["close"]),
-				destroy() {},
-			};
 		command.checkCallback(false);
 		assert.deepEqual(h.calls, [action]);
 		h.close();
@@ -265,16 +268,35 @@ for (const [id, action] of [
 	});
 }
 
+test("reading hide and navigation commands require an existing Finder and query", () => {
+	const h = environment();
+	const hide = h.commands.get("text-finder-hide-find");
+	const next = h.commands.get("text-finder-next-match");
+	assert.equal(hide.checkCallback(true), false);
+	assert.equal(next.checkCallback(true), false);
+	h.search.owners.ensure(h.view).finder = h.finder;
+	h.finder.getSearchCache = () => ({ search: "" });
+	assert.equal(hide.checkCallback(true), true);
+	assert.equal(next.checkCallback(true), false);
+	h.finder.getSearchCache = () => ({ search: "cat" });
+	h.finder.isVisible = () => false;
+	assert.equal(hide.checkCallback(true), false);
+	assert.equal(next.checkCallback(true), true);
+	assert.equal(h.created(), 0);
+	h.search.dispose();
+});
+
 test("reading replace and replace-all command callbacks never resolve an editable Finder", () => {
 	const h = environment();
-	for (const id of [
-		"text-finder-replace",
-		"text-finder-replace-all",
-		"text-finder-show-find-and-replace",
-		"text-finder-toggle-replace",
-	]) {
-		h.commands.get(id).editorCallback(h.view.editor, h.view);
+	h.search.owners.ensure(h.view).finder = h.finder;
+	for (const id of ["text-finder-replace", "text-finder-replace-all"]) {
+		const command = h.commands.get(id);
+		assert.equal(command.editorCallback, undefined);
+		assert.equal(command.editorCheckCallback(true, h.view.editor, h.view), false);
+		assert.equal(command.editorCheckCallback(false, h.view.editor, h.view), false);
 	}
+	for (const id of ["text-finder-show-find-and-replace", "text-finder-toggle-replace"])
+		h.commands.get(id).editorCallback(h.view.editor, h.view);
 	assert.equal(h.created(), 0);
 	assert.equal(h.calls.length, 0);
 	h.search.dispose();

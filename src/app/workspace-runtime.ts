@@ -421,11 +421,19 @@ export class EditorSearch {
 		view.showSearch();
 	}
 
-	private getCommandFinder(editor: Editor, info: MarkdownView | MarkdownFileInfo) {
+	private commandView(editor: Editor, info: MarkdownView | MarkdownFileInfo) {
 		const view = info instanceof MarkdownView ? info : this.findViewForEditor(editor);
-		return view && view.editor === editor && this.getEditorContext(view)
-			? this.getFinder(view)
-			: null;
+		return view && view.editor === editor && this.getEditorContext(view) ? view : null;
+	}
+
+	private getCommandFinder(editor: Editor, info: MarkdownView | MarkdownFileInfo) {
+		const view = this.commandView(editor, info);
+		return view ? this.getFinder(view) : null;
+	}
+
+	private getExistingCommandFinder(editor: Editor, info: MarkdownView | MarkdownFileInfo) {
+		const view = this.commandView(editor, info);
+		return view ? (this.owners.get(view)?.finder ?? null) : null;
 	}
 
 	private findViewForEditor(editor: Editor): MarkdownView | null {
@@ -629,6 +637,7 @@ export class EditorSearch {
 			finder: (view) => this.getFinder(view),
 			existingFinder: (view) => this.owners.get(view)?.finder,
 			editorFinder: (editor, info) => this.getCommandFinder(editor, info),
+			existingEditorFinder: (editor, info) => this.getExistingCommandFinder(editor, info),
 			useSelection: () => plugin.settings.useSelectionAsSearch,
 			showFinder: (view) => this.showFinder(view),
 			openHistory: () => this.openHistory(),

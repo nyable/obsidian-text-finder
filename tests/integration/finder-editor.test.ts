@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { Compartment, EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { createFinderEditor } from "../../src/platform/codemirror/finder-editor";
@@ -16,11 +16,13 @@ import type { FinderHost } from "../../src/features/finder/contracts";
 const editors: EditorView[] = [];
 afterEach(() => {
 	for (const editor of editors.splice(0)) editor.destroy();
+	vi.restoreAllMocks();
+	Reflect.deleteProperty(document, "activeElement");
 });
 
-function environment(extensions: import("@codemirror/state").Extension = []) {
+function environment(extensions: import("@codemirror/state").Extension = [], parent?: HTMLElement) {
 	const state = EditorState.create({ doc: "cat cat", extensions });
-	const editorView = new EditorView({ state });
+	const editorView = new EditorView(parent ? { state, parent } : { state });
 	editors.push(editorView);
 	const dispatch = vi.spyOn(editorView, "dispatch");
 	// Deliberate boundary fixture: only the CodeMirror transaction capability is used.
@@ -46,6 +48,52 @@ function environment(extensions: import("@codemirror/state").Extension = []) {
 		},
 	};
 }
+function setActiveElement(element: Element | null) {
+	Object.defineProperty(document, "activeElement", {
+		configurable: true,
+		get: () => element,
+	});
+}
+
+it("focuses the editor only from a neutral active page", () => {
+	const parent = document.createElement("div");
+	document.body.append(parent);
+	onTestFinished(() => parent.remove());
+	const h = environment([], parent);
+	const snapshot = h.port.current()!;
+	const focus = vi.spyOn(h.initial.editorView, "focus").mockImplementation(() => {});
+	const hasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+
+	setActiveElement(document.body);
+	h.port.focus(snapshot);
+	expect(focus).toHaveBeenCalledOnce();
+
+	focus.mockClear();
+	const input = document.createElement("input");
+	parent.append(input);
+	setActiveElement(input);
+	h.port.focus(snapshot);
+	expect(focus).not.toHaveBeenCalled();
+
+	setActiveElement(document.body);
+	hasFocus.mockReturnValue(false);
+	h.port.focus(snapshot);
+	expect(focus).not.toHaveBeenCalled();
+
+	hasFocus.mockReturnValue(true);
+	setActiveElement(h.initial.editorView.contentDOM);
+	h.port.focus(snapshot);
+	expect(focus).toHaveBeenCalledOnce();
+
+	focus.mockClear();
+	const widget = document.createElement("input");
+	h.initial.editorView.contentDOM.append(widget);
+	setActiveElement(widget);
+	h.port.focus(snapshot);
+	expect(focus).not.toHaveBeenCalled();
+	widget.remove();
+});
+
 it("retains stable opaque identities but never exposes host instances", () => {
 	const h = environment(),
 		one = h.port.current(),
@@ -345,3 +393,143 @@ it.each(["partial", "rewritten"])(
 		expect(h.dispatch.mock.calls.filter(([spec]) => spec && "changes" in spec)).toHaveLength(1);
 	},
 );
+
+function modeEnvironment(
+	options: {
+		source?: boolean;
+		livePreview?: boolean | undefined;
+		deferFirstWrite?: boolean;
+	} = {},
+) {
+	let source = options.source ?? false;
+	let deferred: (() => void) | null = null;
+	let writes = 0;
+	const writeStates: Record<string, unknown>[] = [];
+	const view = {
+		getState: () => ({ mode: "source", source }),
+		setState: (next: Record<string, unknown>) => {
+			writeStates.push({ ...next });
+			const apply = () => {
+				source = next.source === true;
+			};
+			if (options.deferFirstWrite && writes++ === 0)
+				return new Promise<void>((resolve) => {
+					deferred = () => {
+						apply();
+						resolve();
+					};
+				});
+			apply();
+			return undefined;
+		},
+	};
+	const scrolls: { from: number; to: number }[] = [];
+	const editor = {
+		scrollIntoView: (range: { from: number; to: number }) => scrolls.push(range),
+		offsetToPos: (offset: number) => offset,
+	};
+	const initial: EditorContext = {
+		view: view as unknown as EditorContext["view"],
+		editor: editor as unknown as EditorContext["editor"],
+		editorView: {} as EditorContext["editorView"],
+		file: null,
+		doc: EditorState.create({ doc: "cat cat" }).doc,
+	};
+	let current = initial;
+	const port = createFinderEditor(
+		() => current,
+		() => ({ getConfig: () => options.livePreview }) as unknown as Vault,
+		() => null,
+	);
+	return {
+		port,
+		writeStates,
+		scrolls,
+		state: () => source,
+		resolve: () => deferred?.(),
+		rebuild(doc: EditorContext["doc"] = current.doc) {
+			current = { ...current, editorView: {} as EditorContext["editorView"], doc };
+		},
+	};
+}
+
+it("prepares source mode only when the editor is in live preview", () => {
+	const h = modeEnvironment({ source: false, livePreview: true });
+	const snapshot = h.port.current()!;
+	h.port.prepareSource(snapshot);
+	h.port.reveal(snapshot, { from: 0, to: 3, index: 0 });
+	expect(h.scrolls).toEqual([{ from: 0, to: 3 }]);
+	expect(h.writeStates).toEqual([{ mode: "source", source: true }]);
+	expect(h.state()).toBe(true);
+});
+
+it("reveal does not write editor mode", () => {
+	const h = modeEnvironment({ source: false, livePreview: true });
+	h.port.reveal(h.port.current()!, { from: 0, to: 3, index: 0 });
+	expect(h.scrolls).toEqual([{ from: 0, to: 3 }]);
+	expect(h.writeStates).toEqual([]);
+});
+
+it("does not rewrite an editor that is already in source mode", () => {
+	const h = modeEnvironment({ source: true, livePreview: true });
+	const snapshot = h.port.current()!;
+	h.port.prepareSource(snapshot);
+	h.port.reveal(snapshot, { from: 0, to: 3, index: 0 });
+	expect(h.writeStates).toEqual([]);
+});
+
+it("reuses coordinates only when the document itself is unchanged", () => {
+	const h = modeEnvironment();
+	const first = h.port.current()!;
+	h.rebuild(EditorState.create({ doc: "cat cat" }).doc);
+	expect(h.port.sameDocument(first, h.port.current()!)).toBe(true);
+	h.rebuild(EditorState.create({ doc: "cat cat!" }).doc);
+	expect(h.port.sameDocument(first, h.port.current()!)).toBe(false);
+});
+
+it("restores only a mode this adapter forced, then clears the ownership", () => {
+	const h = modeEnvironment({ source: false, livePreview: true });
+	const snapshot = h.port.current()!;
+	h.port.prepareSource(snapshot);
+	h.port.reveal(snapshot, { from: 0, to: 3, index: 0 });
+	h.port.restoreMode(snapshot);
+	expect(h.writeStates).toEqual([
+		{ mode: "source", source: true },
+		{ mode: "source", source: false },
+	]);
+	h.port.restoreMode(snapshot);
+	expect(h.writeStates).toHaveLength(2);
+	expect(h.state()).toBe(false);
+});
+
+it("does not reset a manually chosen source mode", () => {
+	const h = modeEnvironment({ source: true, livePreview: true });
+	h.port.restoreMode(h.port.current()!);
+	expect(h.writeStates).toEqual([]);
+	expect(h.state()).toBe(true);
+});
+
+it("does not restore without a live preview preference", () => {
+	const h = modeEnvironment({ source: false, livePreview: undefined });
+	const snapshot = h.port.current()!;
+	h.port.prepareSource(snapshot);
+	h.port.reveal(snapshot, { from: 0, to: 3, index: 0 });
+	h.port.restoreMode(snapshot);
+	expect(h.writeStates).toEqual([{ mode: "source", source: true }]);
+});
+
+it("waits for an in-flight mode switch before restoring", async () => {
+	const h = modeEnvironment({ source: false, livePreview: true, deferFirstWrite: true });
+	const snapshot = h.port.current()!;
+	void h.port.prepareSource(snapshot);
+	const restoring = h.port.restoreMode(snapshot);
+	await Promise.resolve();
+	expect(h.writeStates).toEqual([{ mode: "source", source: true }]);
+	h.resolve();
+	await restoring;
+	expect(h.writeStates).toEqual([
+		{ mode: "source", source: true },
+		{ mode: "source", source: false },
+	]);
+	expect(h.state()).toBe(false);
+});

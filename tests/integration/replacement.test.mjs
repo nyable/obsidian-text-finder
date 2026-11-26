@@ -353,10 +353,12 @@ for (const commandId of ["text-finder-replace", "text-finder-replace-all"]) {
 		h.plugin.app.workspace.on = () => {};
 		const editorSearch = new EditorSearch(h.plugin);
 		editorSearch.getCommandFinder = () => h.finder;
+		editorSearch.getExistingCommandFinder = () => h.finder;
 		h.finder.setVisible(false);
 		h.finder.setReplacementText("DOG");
 		h.edit("XXX a cat z");
-		commands.get(commandId).editorCallback();
+		assert.equal(commands.get(commandId).editorCheckCallback(true), true);
+		commands.get(commandId).editorCheckCallback(false);
 		assert.equal(h.content(), "XXX a DOG z");
 	});
 }

@@ -26,6 +26,10 @@ interface CommandHost {
 	finder(view: MarkdownView): FinderCommands;
 	existingFinder(view: MarkdownView): FinderCommands | undefined;
 	editorFinder(editor: Editor, info: MarkdownView | MarkdownFileInfo): FinderCommands | null;
+	existingEditorFinder(
+		editor: Editor,
+		info: MarkdownView | MarkdownFileInfo,
+	): FinderCommands | null;
 	useSelection(): boolean;
 	showFinder(view: MarkdownView): void;
 	openHistory(): void;
@@ -44,6 +48,19 @@ export function registerWorkspaceCommands(host: CommandHost): void {
 		if (!checking) action(view);
 		return true;
 	};
+	const hasSearch = (finder: FinderCommands) => finder.getSearchCache().search.length > 0;
+	const ownerFinderCommand = (
+		checking: boolean,
+		accepts: (finder: FinderCommands) => boolean,
+		action: (finder: FinderCommands) => void,
+	): boolean => {
+		const view = host.activeView();
+		if (!view || !host.isOpen(view)) return false;
+		const finder = host.existingFinder(view);
+		if (!finder || !accepts(finder)) return false;
+		if (!checking) action(finder);
+		return true;
+	};
 	add({
 		id: CMD.FIND_IN_SELECTION,
 		name: i18n.t("commands.FindInSelection.name"),
@@ -56,7 +73,11 @@ export function registerWorkspaceCommands(host: CommandHost): void {
 		id: CMD.RESET_POSITION,
 		name: i18n.t("search.tip.ResetFinderPosition"),
 		checkCallback: (checking) =>
-			ownerCommand(checking, (view) => host.existingFinder(view)?.resetFinderPosition()),
+			ownerFinderCommand(
+				checking,
+				() => true,
+				(finder) => finder.resetFinderPosition(),
+			),
 	});
 	add({
 		id: CMD.SHOW_FIND,
@@ -83,7 +104,11 @@ export function registerWorkspaceCommands(host: CommandHost): void {
 		id: CMD.HIDE_FIND,
 		name: i18n.t("commands.HideFind.name"),
 		checkCallback: (checking) =>
-			ownerCommand(checking, (view) => host.existingFinder(view)?.closeFinder()),
+			ownerFinderCommand(
+				checking,
+				(finder) => finder.isVisible(),
+				(finder) => finder.closeFinder(),
+			),
 	});
 	add({
 		id: CMD.TOGGLE_FIND,
@@ -106,34 +131,38 @@ export function registerWorkspaceCommands(host: CommandHost): void {
 		id: CMD.PREVIOUS_MATCH,
 		name: i18n.t("commands.PreviousMatch.name"),
 		checkCallback: (checking) =>
-			ownerCommand(checking, (view) => host.finder(view).toPreviousMatch()),
+			ownerFinderCommand(checking, hasSearch, (finder) => finder.toPreviousMatch()),
 	});
 	add({
 		id: CMD.NEXT_MATCH,
 		name: i18n.t("commands.NextMatch.name"),
 		checkCallback: (checking) =>
-			ownerCommand(checking, (view) => host.finder(view).toNextMatch()),
+			ownerFinderCommand(checking, hasSearch, (finder) => finder.toNextMatch()),
 	});
 	add({
 		id: CMD.REPLACE,
 		name: i18n.t("commands.Replace.name"),
-		editorCallback: (editor, info) => {
-			const finder = host.editorFinder(editor, info);
-			if (finder)
+		editorCheckCallback: (checking, editor, info) => {
+			const finder = host.existingEditorFinder(editor, info);
+			if (!finder || !hasSearch(finder)) return false;
+			if (!checking)
 				void Promise.resolve(finder.replaceOnce()).catch((error) =>
 					host.reportError(error),
 				);
+			return true;
 		},
 	});
 	add({
 		id: CMD.REPLACE_ALL,
 		name: i18n.t("commands.ReplaceAll.name"),
-		editorCallback: (editor, info) => {
-			const finder = host.editorFinder(editor, info);
-			if (finder)
+		editorCheckCallback: (checking, editor, info) => {
+			const finder = host.existingEditorFinder(editor, info);
+			if (!finder || !hasSearch(finder)) return false;
+			if (!checking)
 				void Promise.resolve(
 					finder.replaceAllMatchedText(finder.getSearchCache().replace),
 				).catch((error) => host.reportError(error));
+			return true;
 		},
 	});
 	add({

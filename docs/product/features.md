@@ -17,17 +17,21 @@
 | `text-finder-show-find` | 打开查找 | 编辑／阅读 |
 | `text-finder-find-in-selection` | 捕获精确选区并打开查找，保留已有查询 | 编辑／阅读 |
 | `text-finder-show-find-and-replace` | 打开查找与替换 | 编辑 |
-| `text-finder-hide-find` | 关闭查找 | 当前 Markdown 视图 |
+| `text-finder-hide-find` | 关闭查找 | 当前 Markdown 视图的可见已有 Finder，不创建新实例 |
 | `text-finder-reset-position` | 恢复查找框默认位置 | 当前 Markdown 视图的已有 Finder，不创建新实例 |
 | `text-finder-toggle-find` | 切换查找显示 | 当前 Markdown 视图 |
 | `text-finder-toggle-replace` | 切换替换区域 | 编辑 |
-| `text-finder-previous-match` | 上一个匹配 | 编辑／阅读 |
-| `text-finder-next-match` | 下一个匹配 | 编辑／阅读 |
-| `text-finder-replace` | 替换一次 | 编辑 |
-| `text-finder-replace-all` | 全部替换 | 编辑 |
+| `text-finder-previous-match` | 上一个匹配 | 编辑／阅读的已有 Finder，查询非空 |
+| `text-finder-next-match` | 下一个匹配 | 编辑／阅读的已有 Finder，查询非空 |
+| `text-finder-replace` | 替换一次 | 编辑中的已有 Finder，查询非空 |
+| `text-finder-replace-all` | 全部替换 | 编辑中的已有 Finder，查询非空 |
 | `show-search-history` | 打开历史弹窗 | 打开不要求 Markdown 视图；复用要求可搜索视图 |
 | `text-finder-apply-preset` | 打开预设分类，选择后应用配置但不写正文 | 打开不要求 Markdown 视图；应用要求可搜索视图 |
 | `text-finder-save-preset` | 捕获当前视图配置，打开命名保存表单 | 编辑／阅读 |
+
+命令可用性按当前 owner 的现有会话判定，检查时不创建 Finder：上一项／下一项与替换／全部替换需要已有 Finder 且查询非空；关闭查找需要已有 Finder 可见；恢复位置需要已有 Finder。保留查询的隐藏会话仍可导航或替换；从未打开、查询为空或被 `clearAfterHidden` 清空时不显示。打开／切换查找及替换区域仍作为入口，可在执行时懒创建。
+
+依据：`src/app/workspace-commands.ts:ownerFinderCommand()`／`hasSearch()`、`src/app/workspace-runtime.ts:getExistingCommandFinder()`；回归：`tests/integration/editor-isolation.test.mjs`、`tests/integration/reading-commands.test.mjs`、`tests/component/finder-panel.test.mjs`。
 
 ## 查找与替换
 
@@ -87,7 +91,7 @@
 - 应用预设一次性填入配置并发起匹配，不自动替换、不修改全局默认值、不捕获新选区；保留当前选区及失效限制。恢复保存的替换行折叠状态，未保存替换对象时清除旧替换值；旧版仅查找预设默认收起。阅读仅应用查找部分，仍强制收起，不把替换值留给后续编辑模式、不切换模式。显式应用计一次历史使用，紧接导航不重复计数。
 - 预设编辑是独立草稿，取消不保存，关闭有改动的草稿需明确丢弃；修改 Finder 不自动更新预设。名称去首尾空白后区分大小写且唯一，新建／改名／另存／撤销均不能制造重名；已有重名数据保留配置，提示逐项改名。另存先在同一弹窗进入命名步骤，预填并全选草稿名称，确认不同的可用名称后才创建新 ID，返回编辑保留配置草稿。历史转预设只以文字创建，默认普通文本、不含替换，不能还原旧选项或借用当前替换值。磁盘保存异步且可能失败，不把内存更新等同持久化成功。
 - 禁用历史保留已有记录，停止记录／统计及输入框上下键历史导航；命令仍可打开弹窗，已有记录仍可操作。工具栏历史按钮禁用。
-- 搜索／替换工具栏分别支持顺序及 `inline`（常驻）、`more`（更多）、`hidden`（隐藏）；隐藏按钮不移除命令能力。
+- 搜索／替换工具栏分别支持顺序及 `inline`（常驻）、`more`（更多）、`hidden`（隐藏）；隐藏工具栏按钮不移除对应命令，命令是否出现仍按当前 Finder 与查询状态判定。
 - 支持拖动、上下按钮、手柄方向键排序和单栏恢复默认；关闭按钮与展开替换入口固定。
 - 所有支持版本的“外观”分类顶部固定完整实时纯展示预览，下方颜色及工具栏配置独立滚动；颜色、搜索选区、搜索栏按钮、替换栏按钮四个分组可独立折叠，默认全部折叠，分类 Tab 提供悬停、选中、按下及键盘聚焦样式。预览始终展开两行、无任何操作。每个按钮使用独立配置块，左侧整高拖动区，上层身份／排序、下层显示位置／默认开关；正则、大小写及全字匹配项支持默认开启。分组标题旁的回退图标提示“恢复默认设置”，点击直接恢复，仅作用于本组；搜索栏同时恢复布局及三个默认选项，替换栏仅恢复布局，不改变已有 Finder 或颜色。颜色整组和单项恢复也直接执行，无确认框，统一提示“已恢复默认设置”。
 - 外观页按钮显示位置使用主题化自定义下拉，支持鼠标／键盘、当前项勾选和视口边缘上翻；导航不修改配置，明确选择不同值才保存，保持现有显示位置含义。“默认开启”文字与开关采用局部居中布局；历史分类的排序下拉不变。依据：`src/features/settings/ui/settings-select.ts`、`settings-view.ts`、`tests/component/settings-select.test.mjs`、`tests/integration/main-settings.test.mjs`。
@@ -128,8 +132,8 @@
 | 查找 | `clearAfterHidden` | 默认关闭；开启后关闭 Finder 同时清空查询和替换输入，保留匹配选项，详见 interactions 的关闭契约 |
 | 查找 | `enableInputHotkeys` | 默认开启；输入框 Enter 快捷操作 |
 | 查找 | `useSelectionAsSearch` | 默认开启；打开时取所属视图选区 |
-| 查找 | `sourceModeWhenSearch` | 默认开启；编辑匹配定位时强制源码模式 |
-| 查找 | `moveCursorToMatch` | 默认开启；选中当前编辑匹配 |
+| 查找 | `sourceModeWhenSearch` | 默认开启；编辑匹配定位时，若当前为实时预览则临时切换到源码；仅撤销本次强制，关闭后隐藏导航不自动恢复 |
+| 查找 | `moveCursorToMatch` | 默认开启；选中当前编辑匹配；隐藏导航发布选区后，仅当页面焦点中立或已在本编辑器时回焦以显示原生选区 |
 | 兼容字段（无控件） | `finderDockSide` | 保留历史 left／right 值，缺省 right；新手势由拖动方向选择两侧，不覆盖历史持久化值 |
 | 常规 | `finderAutoDock` | 默认关闭；完整框拖动松手时自动贴边收起，左右均可；不保存临时位置 |
 | 替换 | `useEscapeCharInReplace` | 默认开启；仅作用于正则替换 |

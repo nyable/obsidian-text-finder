@@ -8,9 +8,9 @@ interface NavigationEffects {
 	canReportAsyncFailure(): boolean;
 }
 
-/** Reveal may start an uncancellable host mode change. Selection is a separate
- * effect, accepted only after the original request and editor are still valid.
- * Synchronous hosts retain synchronous publication and return timing. */
+/** Reveal and selection are separate effects: selection is accepted only after
+ * the original request and editor are still valid. Synchronous hosts retain
+ * synchronous publication and return timing. */
 export function navigateToMatch(effects: NavigationEffects): boolean | Promise<boolean> {
 	const complete = () => {
 		if (!effects.currentRequest()) return false;

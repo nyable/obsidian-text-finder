@@ -45,10 +45,13 @@ export interface EditorPort {
 		current?: () => boolean,
 	): void;
 	commitResult(snapshot: EditingSnapshot): ReplacementCommitResult;
-	reveal(
-		snapshot: EditingSnapshot,
-		match: MatchOffset,
-		sourceMode: boolean,
-	): void | Promise<void>;
+	/** Coordinates stay valid across a view rebuild when this returns true. */
+	sameDocument(left: EditingSnapshot, right: EditingSnapshot): boolean;
+	/** Switch to source mode before navigation so selection targets the final view. */
+	prepareSource(snapshot: EditingSnapshot): void | Promise<void>;
+	reveal(snapshot: EditingSnapshot, match: MatchOffset): void | Promise<void>;
+	/** Sync the native selection after hidden navigation without stealing focus
+	 * from an unrelated control. */
+	focus(snapshot: EditingSnapshot): void;
 	restoreMode(snapshot: EditingSnapshot): void | Promise<void>;
 }

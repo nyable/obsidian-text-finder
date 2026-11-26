@@ -55,6 +55,51 @@ export function createFinderEditor(
 		if (!value) throw new Error("Unknown editing snapshot");
 		return value;
 	};
+	// Track only modes this adapter actually changed. A manually chosen Source
+	// mode must survive an unrelated finder close.
+	const forcedViews = new WeakSet<object>();
+	// Close can arrive while a host mode switch is still settling; serialize the
+	// restore after that write so an older Promise cannot put Source mode back.
+	const pendingModes = new WeakMap<object, Promise<void>>();
+	const writeMode = (view: EditorContext["view"], state: Record<string, unknown>) => {
+		const result: unknown = view.setState(state, { history: false });
+		if (!result || typeof (result as PromiseLike<unknown>).then !== "function") return;
+		const operation = result as Promise<void>;
+		const settled = Promise.resolve(operation).then(
+			() => undefined,
+			() => undefined,
+		);
+		pendingModes.set(view, settled);
+		void settled.then(() => {
+			if (pendingModes.get(view) === settled) pendingModes.delete(view);
+		});
+		return operation;
+	};
+	const restoreForcedMode = (view: EditorContext["view"]) => {
+		if (!forcedViews.has(view)) return;
+		const state = view.getState();
+		if (state.mode !== "source") return;
+		const preference = getLivePreviewPreference(vault());
+		if (preference === undefined) return;
+		forcedViews.delete(view);
+		const target = !preference;
+		if (state.source === target) return;
+		state.source = target;
+		return writeMode(view, state);
+	};
+	const forceSource = (view: EditorContext["view"]) => {
+		const state = view.getState();
+		if (state.mode !== "source" || state.source === true) return;
+		state.source = true;
+		forcedViews.add(view);
+		return writeMode(view, state);
+	};
+	// Prepare before navigation so selection is committed to the final view.
+	const prepareSource = (view: EditorContext["view"]): void | Promise<void> => {
+		const pending = pendingModes.get(view);
+		if (pending) return pending.then(() => prepareSource(view));
+		return forceSource(view);
+	};
 	return {
 		ownerFile: () => file(ownerFile()),
 		current() {
@@ -167,24 +212,50 @@ export function createFinderEditor(
 				changeCount: complete ? commit.count : null,
 			};
 		},
-		reveal(snapshot, match, sourceMode) {
-			const { editor, view } = raw(snapshot);
+		sameDocument(left, right) {
+			const a = raw(left),
+				b = raw(right);
+			return a.doc === b.doc || a.doc.eq(b.doc);
+		},
+		prepareSource(snapshot) {
+			return prepareSource(raw(snapshot).view);
+		},
+		reveal(snapshot, match) {
+			const { editor } = raw(snapshot);
 			editor.scrollIntoView(
 				{ from: editor.offsetToPos(match.from), to: editor.offsetToPos(match.to) },
 				true,
 			);
-			const state = view.getState();
-			if (sourceMode && state.mode === "source") state.source = true;
-			return view.setState(state, { history: false });
+		},
+		focus(snapshot) {
+			const { editorView } = raw(snapshot);
+			const content = editorView.contentDOM;
+			const doc = editorView.dom?.ownerDocument;
+			const win = doc?.defaultView;
+			if (!doc || !win || !doc.hasFocus()) return;
+			const active = doc.activeElement;
+			// Only resume focus from a neutral page state or from inside this
+			// editor. Menus, settings and the visible Finder keep their focus.
+			if (
+				active &&
+				active !== doc.body &&
+				active !== doc.documentElement &&
+				active !== content &&
+				!content?.contains(active)
+			)
+				return;
+			if (active && active !== content && active.closest("input, textarea, select, button"))
+				return;
+			// EditorView.focus() also synchronizes the native DOM selection
+			// from the CodeMirror state, which is what makes a hidden match visible.
+			if (typeof editorView.focus === "function") editorView.focus();
 		},
 		restoreMode(snapshot) {
-			const { view } = raw(snapshot),
-				state = view.getState();
-			if (state.mode !== "source") return;
-			const preference = getLivePreviewPreference(vault());
-			if (preference === undefined) return;
-			state.source = !preference;
-			return view.setState(state, { history: false });
+			const { view } = raw(snapshot);
+			if (!forcedViews.has(view)) return;
+			const pending = pendingModes.get(view);
+			if (pending) return pending.then(() => restoreForcedMode(view));
+			return restoreForcedMode(view);
 		},
 	};
 }
